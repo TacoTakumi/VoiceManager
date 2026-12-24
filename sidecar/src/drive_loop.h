@@ -15,7 +15,7 @@
 #pragma once
 
 #include "task_registry.h"
-
+#include "socket_compat.h"
 #include "engine/framework/runtime/session.h"
 
 namespace sidecar {
@@ -28,7 +28,7 @@ namespace sidecar {
 // `request_options` is the caller-merged (registry defaults + operator overrides)
 // map placed opaquely on TaskRequest.options at the initial start_stream and
 // every per-utterance re-arm. The loop never reads a key from it.
-void drive_streaming_session(int fd, engine::runtime::IStreamingVoiceTaskSession & session,
+void drive_streaming_session(Socket fd, engine::runtime::IStreamingVoiceTaskSession & session,
                              const OptionMap & request_options = {});
 
 }  // namespace sidecar

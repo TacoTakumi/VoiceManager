@@ -17,14 +17,24 @@ endif()
 set(AUDIOCPP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../3rdParty/audio.cpp"
     CACHE PATH "Path to the vendored audio.cpp checkout")
 get_filename_component(AUDIOCPP_ROOT_ABS "${AUDIOCPP_ROOT}" ABSOLUTE)
-set(AUDIOCPP_BUILD "${AUDIOCPP_ROOT}/build/linux-cuda-release"
+if (WIN32)
+    set(_AUDIOCPP_DEFAULT_BUILD "${AUDIOCPP_ROOT}/build/windows-cuda-release")
+else()
+    set(_AUDIOCPP_DEFAULT_BUILD "${AUDIOCPP_ROOT}/build/linux-cuda-release")
+endif()
+set(AUDIOCPP_BUILD "${_AUDIOCPP_DEFAULT_BUILD}"
     CACHE PATH "Path to the audio.cpp build tree holding the prebuilt static libraries")
 set(CJSON_DIR "${AUDIOCPP_ROOT}/external/cJSON")
 
-if (NOT EXISTS "${AUDIOCPP_BUILD}/libengine_runtime.a")
+if (WIN32)
+    set(AUDIOCPP_ENGINE_LIB "${AUDIOCPP_BUILD}/engine_runtime.lib")
+else()
+    set(AUDIOCPP_ENGINE_LIB "${AUDIOCPP_BUILD}/libengine_runtime.a")
+endif()
+if (NOT EXISTS "${AUDIOCPP_ENGINE_LIB}")
     message(FATAL_ERROR
-        "prebuilt engine not found at ${AUDIOCPP_BUILD}/libengine_runtime.a; build audio.cpp "
-        "first (its linux-cuda-release preset) or set -DAUDIOCPP_BUILD=<audio.cpp build dir>")
+        "prebuilt engine not found at ${AUDIOCPP_ENGINE_LIB}; build audio.cpp for this platform first "
+        "or set -DAUDIOCPP_BUILD=<audio.cpp build dir>")
 endif()
 
 # The generic streaming drive loop over engine_runtime (IStreamingVoiceTaskSession
@@ -53,7 +63,11 @@ target_compile_definitions(audiocpp_sidecar PRIVATE
     ENGINE_HAS_CUDA_TORCH_RANDOM=1
     SIDECAR_DEFAULT_ASSETS_ROOT="${AUDIOCPP_ROOT_ABS}"
 )
-target_compile_options(audiocpp_sidecar PRIVATE -O2 -Wall -Wextra)
+if (MSVC)
+    target_compile_options(audiocpp_sidecar PRIVATE /O2 /W4)
+else()
+    target_compile_options(audiocpp_sidecar PRIVATE -O2 -Wall -Wextra)
+endif()
 
 # --- Link the prebuilt audio.cpp engine ------------------------------------------------
 # The archive set has circular references (engine_runtime <-> ggml <-> ...), so it is
@@ -63,20 +77,39 @@ target_compile_options(audiocpp_sidecar PRIVATE -O2 -Wall -Wextra)
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
-find_library(NCCL_LIBRARY NAMES nccl)
-if (NOT NCCL_LIBRARY)
-    message(FATAL_ERROR "libnccl not found; the prebuilt ggml-cuda links against it")
+if (NOT WIN32)
+    find_library(NCCL_LIBRARY NAMES nccl)
+    if (NOT NCCL_LIBRARY)
+        message(FATAL_ERROR "libnccl not found; the prebuilt ggml-cuda links against it")
+    endif()
 endif()
 
 # release-0.6 moved ggml's archive output from <build>/external/ggml/src to
 # <build>/ggml/src (source stays at external/ggml); probe the build tree so the same
 # link line works against either the pinned release-0.3 layout or a 0.6 build.
-if (EXISTS "${AUDIOCPP_BUILD}/ggml/src/libggml.a")
+# Probe platform-specific archive names and output layout.
+if (WIN32)
     set(AUDIOCPP_GGML_BUILD "${AUDIOCPP_BUILD}/ggml/src")
 else()
-    set(AUDIOCPP_GGML_BUILD "${AUDIOCPP_BUILD}/external/ggml/src")
+    if (EXISTS "${AUDIOCPP_BUILD}/ggml/src/libggml.a")
+        set(AUDIOCPP_GGML_BUILD "${AUDIOCPP_BUILD}/ggml/src")
+    else()
+        set(AUDIOCPP_GGML_BUILD "${AUDIOCPP_BUILD}/external/ggml/src")
+    endif()
 endif()
 
+if (WIN32)
+set(AUDIOCPP_STATIC_LIBS
+    ${AUDIOCPP_ENGINE_LIB}
+    ${AUDIOCPP_GGML_BUILD}/ggml.lib
+    ${AUDIOCPP_GGML_BUILD}/ggml-cpu.lib
+    ${AUDIOCPP_GGML_BUILD}/ggml-cuda/ggml-cuda.lib
+    ${AUDIOCPP_GGML_BUILD}/ggml-base.lib
+    ${AUDIOCPP_BUILD}/external/sentencepiece/src/sentencepiece.lib
+    ${AUDIOCPP_BUILD}/cjson_vendor.lib
+    ${AUDIOCPP_BUILD}/yaml_vendor.lib
+)
+else()
 set(AUDIOCPP_STATIC_LIBS
     ${AUDIOCPP_BUILD}/libengine_runtime.a
     ${AUDIOCPP_GGML_BUILD}/libggml.a
@@ -87,7 +120,12 @@ set(AUDIOCPP_STATIC_LIBS
     ${AUDIOCPP_BUILD}/libcjson_vendor.a
     ${AUDIOCPP_BUILD}/libyaml_vendor.a
 )
+endif()
 
+if (WIN32)
+target_link_libraries(audiocpp_sidecar PRIVATE ${AUDIOCPP_STATIC_LIBS}
+    CUDA::cudart CUDA::cufft CUDA::cublas CUDA::cublasLt CUDA::cuda_driver OpenMP::OpenMP_CXX Threads::Threads ws2_32)
+else()
 target_link_libraries(audiocpp_sidecar PRIVATE
     -Wl,--start-group ${AUDIOCPP_STATIC_LIBS} -Wl,--end-group
     CUDA::cudart
@@ -103,12 +141,14 @@ target_link_libraries(audiocpp_sidecar PRIVATE
     rt
     m
 )
+endif()
 
 # --- Sink-throw cancel probe ------------------------------------------------------------
 # MANUAL probe, never run by any suite: throws a sentinel from the stream-event sink
 # mid-generation against the REAL dots_tts session and reports whether the session is
 # reusable afterwards (the recorded verdict selects the TTS cancel mechanism). Links the
 # same prebuilt engine as the sidecar.
+if (NOT WIN32)
 add_executable(sink_throw_probe
     probes/sink_throw_probe.cpp
     src/engine_session.cpp
@@ -141,6 +181,8 @@ target_link_libraries(sink_throw_probe PRIVATE
     m
 )
 
+endif()
+
 # --- Model-free drive-loop tests ------------------------------------------------------
 # The REAL drive loop against a fake IStreamingVoiceTaskSession over a socketpair: no
 # model, no GPU, and deliberately NO engine libraries - the runtime session interface is
@@ -153,6 +195,15 @@ target_link_libraries(sink_throw_probe PRIVATE
 # symbols the chunker never calls, so the target builds with function/data sections and
 # links with --gc-sections: the unused half is discarded and the no-engine-libs
 # property of this binary holds.
+if (WIN32)
+    add_executable(audiocpp_windows_tcp_test tests/windows_tcp_frame_test.cpp src/frame.cpp)
+    target_include_directories(audiocpp_windows_tcp_test PRIVATE src)
+    target_link_libraries(audiocpp_windows_tcp_test PRIVATE ws2_32)
+    enable_testing()
+    add_test(NAME sidecar_windows_tcp_frame COMMAND audiocpp_windows_tcp_test)
+endif()
+
+if (NOT WIN32)
 add_executable(audiocpp_sidecar_tests
     tests/drive_loop_rearm_test.cpp
     tests/tts_drive_test.cpp
@@ -165,8 +216,6 @@ add_executable(audiocpp_sidecar_tests
     ${AUDIOCPP_ROOT}/src/framework/text/chunking.cpp
     ${AUDIOCPP_ROOT}/src/framework/io/text.cpp
     ${AUDIOCPP_ROOT}/src/framework/runtime/options.cpp
-    # Since main 624cf918, TaskResult holds a json::Value (CustomSchemaOutput), so its
-    # destructor is referenced from the session header.
     ${AUDIOCPP_ROOT}/src/framework/io/json.cpp
 )
 target_include_directories(audiocpp_sidecar_tests PRIVATE
@@ -183,3 +232,4 @@ target_compile_options(audiocpp_sidecar_tests PRIVATE
     -O2 -Wall -Wextra -ffunction-sections -fdata-sections)
 target_link_options(audiocpp_sidecar_tests PRIVATE -Wl,--gc-sections)
 target_link_libraries(audiocpp_sidecar_tests PRIVATE Threads::Threads)
+endif()

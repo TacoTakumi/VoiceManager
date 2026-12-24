@@ -28,7 +28,7 @@
 #pragma once
 
 #include "task_registry.h"
-
+#include "socket_compat.h"
 #include "engine/framework/runtime/session.h"
 
 #include <functional>
@@ -71,7 +71,7 @@ struct TtsDriveConfig {
 // `ref_text_required` is the descriptor's per-model flag: dots requires a non-empty
 // reference transcript, voxcpm2 does not. The loop enforces THIS flag - never a family
 // string comparison.
-void drive_tts_session(int fd, engine::runtime::IStreamingVoiceTaskSession & session,
+void drive_tts_session(Socket fd, engine::runtime::IStreamingVoiceTaskSession & session,
                        const OptionMap & request_options, const WavLoader & load_wav,
                        const TtsDriveConfig & config = TtsDriveConfig{},
                        bool ref_text_required = true);

@@ -1,10 +1,7 @@
 #include "frame.h"
 
-#include <cerrno>
 #include <cstring>
 #include <stdexcept>
-
-#include <unistd.h>
 
 namespace sidecar {
 
@@ -12,11 +9,11 @@ namespace {
 
 // Read exactly `n` bytes into `dst`. Returns false only on a clean EOF before the
 // first byte (peer closed at a frame boundary). Throws on EOF mid-read or an I/O error.
-bool read_exact(int fd, void * dst, std::size_t n, bool allow_eof_at_start) {
+bool read_exact(Socket fd, void * dst, std::size_t n, bool allow_eof_at_start) {
     auto * p = static_cast<unsigned char *>(dst);
     std::size_t got = 0;
     while (got < n) {
-        const ssize_t r = ::read(fd, p + got, n - got);
+        const auto r = socket_read(fd, p + got, static_cast<int>(n - got));
         if (r > 0) {
             got += static_cast<std::size_t>(r);
             continue;
@@ -27,33 +24,41 @@ bool read_exact(int fd, void * dst, std::size_t n, bool allow_eof_at_start) {
             }
             throw std::runtime_error("unexpected EOF mid-frame");
         }
-        if (errno == EINTR) {
+#ifdef _WIN32
+        if (r < 0 && socket_error() == WSAEINTR) {
+#else
+        if (r < 0 && socket_error() == EINTR) {
+#endif
             continue;
         }
-        throw std::runtime_error(std::string("read failed: ") + std::strerror(errno));
+        throw std::runtime_error(std::string("read failed: ") + socket_error_text(socket_error()));
     }
     return true;
 }
 
-void write_all(int fd, const void * src, std::size_t n) {
+void write_all(Socket fd, const void * src, std::size_t n) {
     const auto * p = static_cast<const unsigned char *>(src);
     std::size_t sent = 0;
     while (sent < n) {
-        const ssize_t w = ::write(fd, p + sent, n - sent);
+        const auto w = socket_write(fd, p + sent, static_cast<int>(n - sent));
         if (w > 0) {
             sent += static_cast<std::size_t>(w);
             continue;
         }
-        if (w < 0 && errno == EINTR) {
+#ifdef _WIN32
+        if (w < 0 && socket_error() == WSAEINTR) {
+#else
+        if (w < 0 && socket_error() == EINTR) {
+#endif
             continue;
         }
-        throw std::runtime_error(std::string("write failed: ") + std::strerror(errno));
+        throw std::runtime_error(std::string("write failed: ") + socket_error_text(socket_error()));
     }
 }
 
 }  // namespace
 
-bool read_frame(int fd, Frame & out) {
+bool read_frame(Socket fd, Frame & out) {
     unsigned char header[kFrameHeaderBytes];
     if (!read_exact(fd, header, kFrameHeaderBytes, /*allow_eof_at_start=*/true)) {
         return false;
@@ -74,7 +79,7 @@ bool read_frame(int fd, Frame & out) {
     return true;
 }
 
-void write_frame(int fd, MsgType type, const std::string & payload) {
+void write_frame(Socket fd, MsgType type, const std::string & payload) {
     if (payload.size() > kMaxPayloadBytes) {
         throw std::runtime_error("outgoing frame exceeds maximum");
     }

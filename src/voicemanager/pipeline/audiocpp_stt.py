@@ -332,7 +332,7 @@ class _SidecarClient:
         if self._slots is not None:
             self._slots.release()
 
-    def _make_private_socket_path(self) -> str:
+    def _make_private_socket_path(self) -> str | int:
         """Mint a socket path private to THIS session.
 
         The earlier code spawned every sidecar on one fixed VM_AUDIOCPP_SOCKET, and the
@@ -341,10 +341,17 @@ class _SidecarClient:
         listening on an inode nothing could reach. A per-session directory makes that
         collision unrepresentable. Removed in close().
         """
+        if os.name == "nt":
+            # audio.cpp owns the listening socket. Reserve an ephemeral loopback port
+            # only long enough to discover one; the child binds it before we dial.
+            # The bind/close/spawn window is unavoidable with the --tcp-port contract.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                return int(probe.getsockname()[1])
         self._owned_dir = tempfile.mkdtemp(prefix="vm-audiocpp-")
         return os.path.join(self._owned_dir, "sidecar.sock")
 
-    def _dial(self, socket_path: str, *, deadline_s: float = 0.0, retry_delay_s: float = 0.0,
+    def _dial(self, socket_path: str | int, *, deadline_s: float = 0.0, retry_delay_s: float = 0.0,
               proc: subprocess.Popen | None = None) -> socket.socket:
         """Connect to `socket_path`, retrying until `deadline_s` while a spawn warms up.
 
@@ -363,9 +370,10 @@ class _SidecarClient:
         deadline = time.monotonic() + deadline_s
         last_err: Exception | None = None
         while True:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock = socket.socket(socket.AF_INET if os.name == "nt" else socket.AF_UNIX,
+                                 socket.SOCK_STREAM)
             try:
-                sock.connect(socket_path)
+                sock.connect(("127.0.0.1", int(socket_path)) if os.name == "nt" else socket_path)
                 return sock
             except OSError as exc:
                 sock.close()
@@ -381,7 +389,7 @@ class _SidecarClient:
                         f"could not connect to sidecar at {socket_path!r}: {last_err}") from exc
                 time.sleep(retry_delay_s)
 
-    def _spawn(self, bin_path: str, socket_path: str) -> subprocess.Popen:
+    def _spawn(self, bin_path: str, socket_path: str | int) -> subprocess.Popen:
         """Spawn this session's own sidecar on `socket_path` from the VM_AUDIOCPP_* config.
 
         Args mirror sidecar/src/main.cpp usage (--socket/--model/--backend/--device/
@@ -403,7 +411,8 @@ class _SidecarClient:
         message names the RESOLVED absolute path, since a CWD mismatch is the whole
         failure mode and the configured relative string alone would not reveal it.
         """
-        argv = [bin_path, "--socket", socket_path]
+        argv = [bin_path]
+        argv += ["--tcp-port", str(socket_path)] if os.name == "nt" else ["--socket", socket_path]
         model = self._config.get("model", "")
         if model:
             argv += ["--model", model]

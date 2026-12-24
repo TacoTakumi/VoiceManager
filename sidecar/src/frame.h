@@ -6,6 +6,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "socket_compat.h"
 
 #include <string>
 
@@ -20,10 +21,10 @@ struct Frame {
 // Returns true on a complete frame; false on a clean EOF at a frame boundary (peer
 // closed before sending another frame). Throws std::runtime_error on a short read
 // mid-frame or an oversized declared length.
-bool read_frame(int fd, Frame & out);
+bool read_frame(Socket fd, Frame & out);
 
 // Write a full frame (header + payload) to `fd`. Throws std::runtime_error on a write
 // error (including a peer that closed the connection).
-void write_frame(int fd, MsgType type, const std::string & payload);
+void write_frame(Socket fd, MsgType type, const std::string & payload);
 
 }  // namespace sidecar

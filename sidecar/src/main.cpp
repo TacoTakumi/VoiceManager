@@ -13,6 +13,7 @@
 #include "engine_session.h"
 #include "frame.h"
 #include "protocol.h"
+#include "socket_compat.h"
 #include "task_registry.h"
 #include "tts_drive.h"
 
@@ -36,11 +37,16 @@
 #include <vector>
 
 #include <csignal>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+#ifndef _WIN32
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -53,15 +59,19 @@ std::atomic<bool> g_stop{false};
 // pipe can never block the handler (the byte only needs to be there once). Written
 // before the handlers are installed and never changed after, so the handler's read of
 // the fd is race-free.
+#ifndef _WIN32
 int g_stop_pipe[2] = {-1, -1};
+#endif
 
 void on_signal(int) {
     g_stop.store(true);
+#ifndef _WIN32
     if (g_stop_pipe[1] >= 0) {
         const char byte = 1;
         const ssize_t rc = ::write(g_stop_pipe[1], &byte, 1);
         (void) rc;
     }
+#endif
 }
 
 // --- One streaming session per process -------------------------------------
@@ -95,10 +105,11 @@ std::mutex g_session_lock;
 // session thread registers first (main's sweep sees the fd and shuts it down) or main
 // flips g_shutting_down first (the thread sees it and refuses to start a session).
 std::mutex g_conn_mutex;
-int g_live_conn = -1;          // fd of the live session's connection; guarded by g_conn_mutex
+sidecar::Socket g_live_conn = sidecar::kInvalidSocket; // guarded by g_conn_mutex
 bool g_shutting_down = false;  // guarded by g_conn_mutex
 
 // --- Process-fatal-fault handling ------------------------------------------
+#ifndef _WIN32
 //
 // The audio.cpp runtime is native CUDA code whose fatal faults (a GGML_ASSERT ->
 // abort() on a CUDA alloc, a SIGSEGV, ...) cannot be caught and recovered. The process
@@ -151,13 +162,15 @@ void install_fatal_handlers() {
     struct sigaction sa{};
     sa.sa_handler = on_fatal_signal;
     ::sigemptyset(&sa.sa_mask);
-    // SA_RESETHAND + SA_NODEFER: after the handler runs the disposition is default and the
-    // signal is unblocked, so the re-raise terminates immediately with the real signal.
     sa.sa_flags = SA_RESETHAND | SA_NODEFER;
     for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL}) {
         ::sigaction(sig, &sa, nullptr);
     }
 }
+#else
+void init_fault_frame() {}
+void install_fatal_handlers() {}
+#endif
 
 void log_line(const char * level, const std::string & msg) {
     std::fprintf(stderr, "[sidecar] %s: %s\n", level, msg.c_str());
@@ -198,7 +211,7 @@ std::string quote_join(const std::vector<std::string> & items) {
 // Completes the handshake on `fd` against `registry`, opens the selected model's
 // streaming session under `engine_cfg`, and runs the drive loop until BYE/EOF. Never
 // throws: I/O and protocol errors are logged and end the connection.
-void handle_connection(int fd, const sidecar::TaskRegistry & registry,
+void handle_connection(sidecar::Socket fd, const sidecar::TaskRegistry & registry,
                        const sidecar::EngineRuntimeConfig & engine_cfg,
                        int tts_seam_silence_ms) {
     using sidecar::Frame;
@@ -305,7 +318,8 @@ void handle_connection(int fd, const sidecar::TaskRegistry & registry,
 
 // --- Socket setup ----------------------------------------------------------
 
-int bind_and_listen(const std::string & socket_path) {
+#ifndef _WIN32
+sidecar::Socket bind_unix_and_listen(const std::string & socket_path) {
     if (socket_path.size() + 1 > sizeof(sockaddr_un::sun_path)) {
         throw std::runtime_error("socket path is too long for sun_path");
     }
@@ -338,6 +352,23 @@ int bind_and_listen(const std::string & socket_path) {
     }
     return fd;
 }
+#else
+sidecar::Socket bind_tcp_and_listen(unsigned short port) {
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) throw std::runtime_error(sidecar::socket_error_text(WSAGetLastError()));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (::bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        ::listen(s, 16) == SOCKET_ERROR) {
+        const int e = WSAGetLastError();
+        ::closesocket(s);
+        throw std::runtime_error("TCP bind/listen failed: " + sidecar::socket_error_text(e));
+    }
+    return s;
+}
+#endif
 
 #ifndef SIDECAR_DEFAULT_ASSETS_ROOT
 #define SIDECAR_DEFAULT_ASSETS_ROOT ""
@@ -345,8 +376,9 @@ int bind_and_listen(const std::string & socket_path) {
 
 void print_usage() {
     std::fprintf(stderr,
-                 "usage: audiocpp_sidecar --socket <path> --model <gguf> [options]\n"
+                 "usage: audiocpp_sidecar (--socket <path>|--tcp-port <port>) --model <gguf> [options]\n"
                  "  --socket <path>   AF_UNIX socket path to bind and listen on (required)\n"
+                 "  --tcp-port <port> bind 127.0.0.1 TCP (Windows transport)\n"
                  "  --model <path>    model file (GGUF) to load for the streaming session (required)\n"
                  "  --backend <name>  inference backend: cpu|cuda|vulkan|metal|auto (default cpu)\n"
                  "  --device <n>      backend device index (default 0)\n"
@@ -366,6 +398,7 @@ void print_usage() {
 
 int main(int argc, char ** argv) {
     std::string socket_path;
+    int tcp_port = -1;
     std::string assets_root = SIDECAR_DEFAULT_ASSETS_ROOT;
     sidecar::EngineRuntimeConfig engine_cfg;
     int tts_seam_silence_ms = 400;  // 0 disables the seam trim
@@ -376,8 +409,23 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (arg == "--socket" && i + 1 < argc) {
+#ifndef _WIN32
             socket_path = argv[++i];
+#else
+            ++i;
+            std::fprintf(stderr, "[sidecar] error: Windows uses --tcp-port\n");
+            return 2;
+#endif
             continue;
+        }
+        if (arg == "--tcp-port" && i + 1 < argc) {
+#ifdef _WIN32
+            tcp_port = std::atoi(argv[++i]);
+            continue;
+#else
+            std::fprintf(stderr, "[sidecar] error: --tcp-port is Windows-only\n");
+            return 2;
+#endif
         }
         if (arg == "--assets-root" && i + 1 < argc) {
             assets_root = argv[++i];
@@ -420,8 +468,8 @@ int main(int argc, char ** argv) {
         print_usage();
         return 2;
     }
-    if (socket_path.empty()) {
-        std::fprintf(stderr, "[sidecar] error: --socket is required\n");
+    if ((socket_path.empty() && tcp_port < 0) || (!socket_path.empty() && tcp_port >= 0)) {
+        std::fprintf(stderr, "[sidecar] error: specify exactly one of --socket or --tcp-port\n");
         print_usage();
         return 2;
     }
@@ -435,6 +483,7 @@ int main(int argc, char ** argv) {
     // from cwd, so chdir into the vendored assets root before binding. Absolute --socket
     // and --model paths (the norm) are unaffected. Done before bind_and_listen so a
     // relative --socket still binds where the user meant.
+#ifndef _WIN32
     if (!assets_root.empty()) {
         if (::chdir(assets_root.c_str()) != 0) {
             std::fprintf(stderr, "[sidecar] error: could not chdir to assets root '%s': %s\n",
@@ -442,23 +491,32 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+#else
+    if (!assets_root.empty() && _chdir(assets_root.c_str()) != 0) {
+        std::fprintf(stderr, "[sidecar] error: could not chdir to assets root '%s'\n", assets_root.c_str());
+        return 1;
+    }
+#endif
 
+#ifndef _WIN32
     // Writing to a peer that has closed its end must not kill the process (EPIPE
     // surfaces from write() instead and is handled per-connection).
     std::signal(SIGPIPE, SIG_IGN);
-
-    // The stop self-pipe must exist before the handlers that write to it.
     if (::pipe(g_stop_pipe) != 0) {
         std::fprintf(stderr, "[sidecar] error: pipe() failed: %s\n", std::strerror(errno));
         return 1;
     }
     ::fcntl(g_stop_pipe[1], F_SETFL, O_NONBLOCK);
-
     struct sigaction sa{};
-    sa.sa_handler = on_signal;  // wakes main's poll() via the self-pipe
+    sa.sa_handler = on_signal;
     ::sigemptyset(&sa.sa_mask);
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
+#else
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+    std::signal(SIGINT, on_signal);
+#endif
 
     // A process-fatal fault (GGML_ASSERT/abort, SIGSEGV, ...) surfaces to the client as a
     // best-effort ERROR `sidecar_fault` before the process dies.
@@ -467,14 +525,23 @@ int main(int argc, char ** argv) {
 
     const sidecar::TaskRegistry registry = sidecar::TaskRegistry::default_registry();
 
-    int listen_fd = -1;
+    sidecar::Socket listen_fd = sidecar::kInvalidSocket;
     try {
-        listen_fd = bind_and_listen(socket_path);
+#ifdef _WIN32
+        if (tcp_port < 1 || tcp_port > 65535) throw std::runtime_error("--tcp-port must be 1..65535");
+        listen_fd = bind_tcp_and_listen(static_cast<unsigned short>(tcp_port));
+#else
+        listen_fd = bind_unix_and_listen(socket_path);
+#endif
     } catch (const std::exception & ex) {
         log_line("error", ex.what());
         return 1;
     }
+#ifdef _WIN32
+    log_line("info", "listening on 127.0.0.1:" + std::to_string(tcp_port) + "; registered model_task ids: " +
+#else
     log_line("info", "listening on " + socket_path + "; registered model_task ids: " +
+#endif
                          quote_join(registry.ids()));
     log_line("info", "model=" + engine_cfg.model_path + " backend=" + engine_cfg.backend +
                          " device=" + std::to_string(engine_cfg.device));
@@ -514,31 +581,35 @@ int main(int argc, char ** argv) {
 
     while (!g_stop.load()) {
         reap_finished_workers();
+#ifdef _WIN32
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(listen_fd, &readable);
+        timeval wait{0, 200000};
+        if (::select(0, &readable, nullptr, nullptr, &wait) <= 0) continue;
+        const sidecar::Socket conn = ::accept(listen_fd, nullptr, nullptr);
+        if (conn == INVALID_SOCKET) {
+            if (g_stop.load()) break;
+            continue;
+        }
+#else
         pollfd fds[2];
         fds[0] = pollfd{listen_fd, POLLIN, 0};
         fds[1] = pollfd{g_stop_pipe[0], POLLIN, 0};
         if (::poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) {
-                continue;  // signal landed on this thread: re-check g_stop
-            }
+            if (errno == EINTR) continue;
             log_line("warn", std::string("poll() failed: ") + std::strerror(errno));
             continue;
         }
-        if (fds[1].revents != 0) {
-            break;  // stop pipe readable: SIGTERM/SIGINT landed on SOME thread
-        }
-        if ((fds[0].revents & POLLIN) == 0) {
-            continue;
-        }
-        const int conn = ::accept(listen_fd, nullptr, nullptr);
+        if (fds[1].revents != 0 || g_stop.load()) break;
+        if ((fds[0].revents & POLLIN) == 0) continue;
+        const sidecar::Socket conn = ::accept(listen_fd, nullptr, nullptr);
         if (conn < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
-                errno == ECONNABORTED) {
-                continue;  // spurious wakeup or the peer aborted between poll and accept
-            }
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
             log_line("warn", std::string("accept() failed: ") + std::strerror(errno));
             continue;
         }
+#endif
         // Serve on its own thread so the accept loop stays free to answer - rather than
         // strand - a second client. The registry and config are copied in.
         auto done = std::make_shared<std::atomic<bool>>(false);
@@ -567,7 +638,7 @@ int main(int argc, char ** argv) {
                         // The peer may already be gone; the close below is the real answer.
                     }
                     log_line("warn", "refused a concurrent connection: session already live");
-                    ::close(conn);
+                    sidecar::close_socket(conn);
                     return;
                 }
                 // Register as the live connection so main's shutdown sweep can force this
@@ -576,7 +647,7 @@ int main(int argc, char ** argv) {
                 {
                     std::lock_guard<std::mutex> reg(g_conn_mutex);
                     if (g_shutting_down) {
-                        ::close(conn);
+                        sidecar::close_socket(conn);
                         return;
                     }
                     g_live_conn = conn;
@@ -584,15 +655,19 @@ int main(int argc, char ** argv) {
                 // Expose this fd to the fatal-signal handler for the life of the
                 // connection, so a process-fatal fault mid-session can emit a best-effort
                 // ERROR to the client. Safe as a single global: only one session is live.
+#ifndef _WIN32
                 g_conn_fd = conn;
+#endif
                 handle_connection(conn, registry, engine_cfg, tts_seam_silence_ms);
+#ifndef _WIN32
                 g_conn_fd = -1;
+#endif
                 {
                     std::lock_guard<std::mutex> reg(g_conn_mutex);
-                    g_live_conn = -1;
+                    g_live_conn = sidecar::kInvalidSocket;
                 }
                 // close() only after deregistering, so main can never shut down a stale fd.
-                ::close(conn);
+                sidecar::close_socket(conn);
             }),
             done});
     }
@@ -601,18 +676,22 @@ int main(int argc, char ** argv) {
     // session (if any) to EOF, then join every worker - so no thread still holds
     // audio.cpp/CUDA state when main returns and global destructors run. A truly wedged
     // native compute is still bounded by the Python reaper's SIGKILL escalation.
-    ::close(listen_fd);
+    sidecar::close_socket(listen_fd);
     {
         std::lock_guard<std::mutex> reg(g_conn_mutex);
         g_shutting_down = true;
-        if (g_live_conn >= 0) {
-            ::shutdown(g_live_conn, SHUT_RDWR);
+        if (g_live_conn != sidecar::kInvalidSocket) {
+            sidecar::shutdown_socket(g_live_conn);
         }
     }
     for (Worker & worker : workers) {
         worker.thread.join();
     }
+#ifndef _WIN32
     ::unlink(socket_path.c_str());
+#else
+    WSACleanup();
+#endif
     log_line("info", "shut down cleanly");
     return 0;
 }

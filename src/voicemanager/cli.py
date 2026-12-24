@@ -55,13 +55,14 @@ def hangup_means_shutdown(shutdown=None) -> bool:
     session or a closed terminal pane would end the server without its lifespan.
     The lifespan is what stops the VoXtream sidecar, which runs in a session of
     its own so that a stop reaches the server first, and so the hangup never
-    reaches the sidecar: it would live on holding its port and the GPU. The
-    handler sends SIGTERM to this process, which uvicorn turns into the orderly
-    shutdown. A hangup that is already ignored (nohup) stays ignored.
+    reaches the sidecar: it would live on holding its port and the GPU. On Unix the handler sends SIGTERM to this process, which uvicorn turns into orderly shutdown. A hangup that is already ignored (nohup) stays ignored. Windows has no SIGHUP; Uvicorn already handles SIGINT and SIGTERM there.
     """
     import os
     import signal
 
+    # Windows has no SIGHUP. Uvicorn already handles SIGINT and SIGTERM there.
+    if not hasattr(signal, "SIGHUP"):
+        return False
     if signal.getsignal(signal.SIGHUP) is not signal.SIG_DFL:
         return False
     if shutdown is None:

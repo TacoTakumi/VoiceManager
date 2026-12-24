@@ -366,8 +366,13 @@ class _TtsSidecarClient:
             if socket_path:
                 self._sock = self._dial(socket_path, deadline_s=5.0)
             else:
-                self._owned_dir = tempfile.mkdtemp(prefix="vm-audiocpp-tts-")
-                socket_path = os.path.join(self._owned_dir, "sidecar.sock")
+                if os.name == "nt":
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        socket_path = int(probe.getsockname()[1])
+                else:
+                    self._owned_dir = tempfile.mkdtemp(prefix="vm-audiocpp-tts-")
+                    socket_path = os.path.join(self._owned_dir, "sidecar.sock")
                 self._proc = self._spawn(bin_path, socket_path)
                 self._sock = self._dial(socket_path, deadline_s=60.0)
             # The model loads on HELLO and a long-form generation can take minutes;
@@ -381,7 +386,7 @@ class _TtsSidecarClient:
             self._close_locked()
             raise
 
-    def _spawn(self, bin_path: str, socket_path: str) -> subprocess.Popen:
+    def _spawn(self, bin_path: str, socket_path: str | int) -> subprocess.Popen:
         model = self._config.get("model", "")
         if not model:
             raise SidecarError(
@@ -389,7 +394,7 @@ class _TtsSidecarClient:
                             "start without its GGUF")
         argv = [
             bin_path,
-            "--socket", socket_path,
+            *( ["--tcp-port", str(socket_path)] if os.name == "nt" else ["--socket", socket_path] ),
             "--model", model,
             "--backend", str(self._config.get("backend", "cuda")),
             "--device", str(self._config.get("device", 0)),
@@ -408,7 +413,7 @@ class _TtsSidecarClient:
             raise SidecarError("spawn_failed",
                                f"could not spawn TTS sidecar {bin_path!r}: {exc}") from exc
 
-    def _dial(self, socket_path: str, *, deadline_s: float) -> socket.socket:
+    def _dial(self, socket_path: str | int, *, deadline_s: float) -> socket.socket:
         deadline = time.monotonic() + deadline_s
         last_err: Exception | None = None
         while time.monotonic() < deadline:
@@ -417,10 +422,11 @@ class _TtsSidecarClient:
                     "load_failed",
                     f"TTS sidecar exited with status {self._proc.returncode} before "
                     "accepting a connection")
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock = socket.socket(socket.AF_INET if os.name == "nt" else socket.AF_UNIX,
+                                 socket.SOCK_STREAM)
             sock.settimeout(5.0)
             try:
-                sock.connect(socket_path)
+                sock.connect(("127.0.0.1", int(socket_path)) if os.name == "nt" else socket_path)
                 return sock
             except OSError as exc:
                 last_err = exc

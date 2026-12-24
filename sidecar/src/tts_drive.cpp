@@ -5,7 +5,11 @@
 
 #include "cJSON.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <poll.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -207,7 +211,7 @@ bool parse_text_request(const std::string & payload, TextRequest & out, std::str
 // by TTS_DONE {cancelled:true} with its remaining audio discarded; a BYE read here is
 // remembered in `bye_seen` and honoured by the caller AFTER the reply is finished,
 // preserving the queued-BYE behavior from before CANCEL.
-bool service_text_request(int fd, rt::IStreamingVoiceTaskSession & session,
+bool service_text_request(Socket fd, rt::IStreamingVoiceTaskSession & session,
                           const OptionMap & request_options, const WavLoader & load_wav,
                           const TtsDriveConfig & config, const std::string & payload,
                           bool & bye_seen, bool ref_text_required) {
@@ -433,8 +437,16 @@ bool service_text_request(int fd, rt::IStreamingVoiceTaskSession & session,
         // cancel still lands - pinned by the split-write test), and an EOF
         // mid-frame still surfaces as conn_dead via read_frame's throw.
         while (!conn_dead) {
+#ifdef _WIN32
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(fd, &readable);
+            timeval immediate{0, 0};
+            if (::select(0, &readable, nullptr, nullptr, &immediate) <= 0) {
+#else
             struct pollfd pfd{fd, POLLIN, 0};
             if (::poll(&pfd, 1, 0) <= 0 || (pfd.revents & POLLIN) == 0) {
+#endif
                 break;
             }
             Frame in;
@@ -499,7 +511,7 @@ bool service_text_request(int fd, rt::IStreamingVoiceTaskSession & session,
 
 }  // namespace
 
-void drive_tts_session(int fd, rt::IStreamingVoiceTaskSession & session,
+void drive_tts_session(Socket fd, rt::IStreamingVoiceTaskSession & session,
                        const OptionMap & request_options, const WavLoader & load_wav,
                        const TtsDriveConfig & config, bool ref_text_required) {
     try {
