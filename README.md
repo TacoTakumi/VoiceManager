@@ -67,6 +67,8 @@ We kept the older engines. The automated tests still cover each one, and each ha
 
 ## Install
 
+For experimental Windows x64 audio.cpp sidecar support, see the [Windows build guide](docs/windows-build.md).
+
 ```bash
 python3.12 -m venv venv
 source venv/bin/activate

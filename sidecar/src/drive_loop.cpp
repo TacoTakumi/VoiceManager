@@ -126,7 +126,7 @@ rt::SessionPreparationRequest streaming_preparation() {
 
 }  // namespace
 
-void drive_streaming_session(int fd, rt::IStreamingVoiceTaskSession & session,
+void drive_streaming_session(Socket fd, rt::IStreamingVoiceTaskSession & session,
                              const OptionMap & request_options) {
     // Interim deltas are pushed by the session (during process_audio_chunk and finalize,
     // for the ASR streaming model) through this sink; forward each as an EVENT frame.
