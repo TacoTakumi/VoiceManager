@@ -1,6 +1,6 @@
 # Native Windows build / Windows 原生编译
 
-This guide describes the Windows support added in this fork for the audio.cpp sidecar transport. VoiceManager is still a server that requires a compatible audio.cpp build; this change does not bundle audio.cpp, CUDA, model weights, or a ready-to-run binary.
+This guide describes experimental Windows support for the audio.cpp sidecar transport. It is not yet validated on Windows by the upstream maintainer. VoiceManager is still a server that requires a compatible audio.cpp build; this change does not bundle audio.cpp, CUDA, model weights, or a ready-to-run binary.
 
 本文介绍本 fork 为 audio.cpp sidecar transport 增加的 Windows 支持。VoiceManager 仍需配套兼容的 audio.cpp 编译产物；本改动不打包 audio.cpp、CUDA、模型权重或可直接运行的二进制文件。
 
@@ -8,12 +8,12 @@ This guide describes the Windows support added in this fork for the audio.cpp si
 
 - Windows x64, MSVC, CMake, Ninja, and a CUDA toolkit supported by the selected audio.cpp revision.
 - Build the audio.cpp checkout first, then build VoiceManager's sidecar against its generated `.lib` files.
-- On Windows the sidecar listens on loopback TCP (`127.0.0.1`) on a port selected by VoiceManager. On Unix-like systems the existing AF_UNIX transport remains in use.
+- On Windows the sidecar binds loopback TCP (`127.0.0.1`) to port 0 itself, then reports the selected port to VoiceManager over stdout; this avoids a parent-side probe/rebind race. On Unix-like systems the existing AF_UNIX transport remains in use.
 - The framed HELLO/READY and streaming protocol remains the same across transports.
 
 - Windows x64、MSVC、CMake、Ninja，以及所选 audio.cpp 版本支持的 CUDA Toolkit。
 - 先编译 audio.cpp，再使用它生成的 `.lib` 编译 VoiceManager sidecar。
-- Windows sidecar 使用 loopback TCP（`127.0.0.1`），监听由 VoiceManager 选择的端口；Unix-like 系统仍使用原有 AF_UNIX transport。
+- Windows sidecar 自行将 loopback TCP（`127.0.0.1`）绑定到 port 0，再通过 stdout 将选定端口告知 VoiceManager，避免父进程探测端口后释放、子进程再绑定造成的竞争窗口；Unix-like 系统仍使用原有 AF_UNIX transport。
 - 两种 transport 共用相同的 framed HELLO/READY 与 streaming protocol。
 
 ## Build audio.cpp / 编译 audio.cpp
@@ -61,6 +61,6 @@ Python 测试通过 loopback TCP peer 模拟 Windows 平台分支，验证 Pytho
 
 ## Security and limits / 安全与限制
 
-The TCP listener binds only to `127.0.0.1`; do not expose it on a LAN without adding an authenticated, reviewed transport design. Port selection uses a temporary bind-to-zero probe before the child binds the selected port, leaving a small local race window. This Windows transport is intended for the local VoiceManager-to-sidecar connection, not a public service endpoint.
+The TCP listener binds only to `127.0.0.1`; do not expose it on a LAN without adding an authenticated, reviewed transport design. The sidecar binds port 0 itself and reports the chosen port to its parent before model loading; stdout is reserved for this startup handshake and diagnostics remain on stderr. This Windows transport is intended for the local VoiceManager-to-sidecar connection, not a public service endpoint.
 
-TCP listener 仅绑定 `127.0.0.1`；未经具备认证机制的 transport 设计审查，不要将其暴露到 LAN。端口分配会先临时 bind port 0，再由子进程绑定选出的端口，因此存在短暂的本机端口竞争窗口。此 Windows transport 仅供本机 VoiceManager 与 sidecar 通信，不是公共服务 endpoint。
+TCP listener 仅绑定 `127.0.0.1`；未经具备认证机制的 transport 设计审查，不要将其暴露到 LAN。sidecar 自行 bind port 0，并在加载模型前通过 stdout 报告选定端口；stdout 保留给启动握手，诊断信息写入 stderr。此 Windows transport 仅供本机 VoiceManager 与 sidecar 通信，不是公共服务 endpoint。

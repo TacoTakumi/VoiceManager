@@ -1,19 +1,13 @@
 """Native-Windows loopback transport contract tests; no model or sidecar needed."""
 from __future__ import annotations
 
+import io
 import json
 import socket
 import struct
 import threading
-import sys
 import types
 from unittest import mock
-
-# Pipeline package imports VADIterator at module import; transport tests do not use VAD.
-silero_stub = types.ModuleType("silero_vad")
-silero_stub.VADIterator = object
-sys.modules.setdefault("silero_vad", silero_stub)
-sys.modules.setdefault("soundfile", types.ModuleType("soundfile"))
 
 from voicemanager.pipeline import audiocpp_stt, audiocpp_tts
 
@@ -87,14 +81,21 @@ def test_tts_dials_loopback_tcp_and_preserves_hello_frame():
         client.close()
 
 
-def test_windows_spawn_uses_exact_tcp_port_cli_option():
+def test_windows_spawn_requests_child_owned_ephemeral_port():
     stt = audiocpp_stt._SidecarClient({})
     tts = audiocpp_tts._TtsSidecarClient({"model": "unused.gguf"})
     with mock.patch.object(audiocpp_stt.os, "name", "nt"), \
          mock.patch.object(audiocpp_stt.subprocess, "Popen") as popen:
-        stt._spawn("fake.exe", 45678)
-        assert popen.call_args.args[0][:3] == ["fake.exe", "--tcp-port", "45678"]
+        stt._spawn("fake.exe", 0)
+        assert popen.call_args.args[0][:3] == ["fake.exe", "--tcp-port", "0"]
     with mock.patch.object(audiocpp_tts.os, "name", "nt"), \
          mock.patch.object(audiocpp_tts.subprocess, "Popen") as popen:
-        tts._spawn("fake.exe", 45679)
-        assert popen.call_args.args[0][:3] == ["fake.exe", "--tcp-port", "45679"]
+        tts._spawn("fake.exe", 0)
+        assert popen.call_args.args[0][:3] == ["fake.exe", "--tcp-port", "0"]
+
+
+def test_child_announced_tcp_port_is_parsed():
+    assert audiocpp_stt._SidecarClient._read_tcp_port(
+        types.SimpleNamespace(stdout=io.StringIO("SIDECAR_TCP_PORT=43210\n"))) == 43210
+    assert audiocpp_tts._TtsSidecarClient._read_tcp_port(
+        types.SimpleNamespace(stdout=io.StringIO("SIDECAR_TCP_PORT=43211\n"))) == 43211

@@ -65,12 +65,9 @@ We kept the older engines. The automated tests still cover each one, and each ha
 - An NVIDIA GPU with CUDA is strongly recommended. CPU works for Whisper and OpenVoice, but slowly.
 - For the audio.cpp engine: CMake, Ninja, a C++ compiler and the CUDA toolkit
 
-## Native Windows / Windows 原生支持
+## Install
 
-This fork adds a Windows x64 transport/build path for the audio.cpp sidecar. It is not a bundled VoiceManager installer: you must build a compatible audio.cpp revision and the sidecar, install VoiceManager's Python requirements, and provide your own model files. See the bilingual [Windows build guide](docs/windows-build.md) for prerequisites, commands, tests, and limitations.
-
-本 fork 增加了 audio.cpp sidecar 的 Windows x64 transport/编译路径，但不是打包好的 VoiceManager 安装程序：仍需编译兼容版本的 audio.cpp 与 sidecar、安装 VoiceManager Python requirements，并自行准备模型文件。依赖、命令、测试和限制见双语 [Windows 编译指南](docs/windows-build.md)。
-
+For experimental Windows x64 audio.cpp sidecar support, see the [Windows build guide](docs/windows-build.md).
 
 ```bash
 python3.12 -m venv venv

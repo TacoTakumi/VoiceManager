@@ -162,6 +162,8 @@ void install_fatal_handlers() {
     struct sigaction sa{};
     sa.sa_handler = on_fatal_signal;
     ::sigemptyset(&sa.sa_mask);
+    // SA_RESETHAND + SA_NODEFER: after the handler runs the disposition is default and the
+    // signal is unblocked, so the re-raise terminates immediately with the real signal.
     sa.sa_flags = SA_RESETHAND | SA_NODEFER;
     for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL}) {
         ::sigaction(sig, &sa, nullptr);
@@ -353,20 +355,27 @@ sidecar::Socket bind_unix_and_listen(const std::string & socket_path) {
     return fd;
 }
 #else
-sidecar::Socket bind_tcp_and_listen(unsigned short port) {
+struct TcpListener { sidecar::Socket socket; unsigned short port; };
+TcpListener bind_tcp_and_listen(unsigned short requested_port) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) throw std::runtime_error(sidecar::socket_error_text(WSAGetLastError()));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
+    addr.sin_port = htons(requested_port);
     if (::bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR ||
         ::listen(s, 16) == SOCKET_ERROR) {
         const int e = WSAGetLastError();
         ::closesocket(s);
         throw std::runtime_error("TCP bind/listen failed: " + sidecar::socket_error_text(e));
     }
-    return s;
+    int addr_len = sizeof(addr);
+    if (::getsockname(s, reinterpret_cast<sockaddr *>(&addr), &addr_len) == SOCKET_ERROR) {
+        const int e = WSAGetLastError();
+        ::closesocket(s);
+        throw std::runtime_error("TCP getsockname failed: " + sidecar::socket_error_text(e));
+    }
+    return {s, ntohs(addr.sin_port)};
 }
 #endif
 
@@ -378,7 +387,7 @@ void print_usage() {
     std::fprintf(stderr,
                  "usage: audiocpp_sidecar (--socket <path>|--tcp-port <port>) --model <gguf> [options]\n"
                  "  --socket <path>   AF_UNIX socket path to bind and listen on (required)\n"
-                 "  --tcp-port <port> bind 127.0.0.1 TCP (Windows transport)\n"
+                 "  --tcp-port <port> bind 127.0.0.1 TCP (0 selects an ephemeral port)\n"
                  "  --model <path>    model file (GGUF) to load for the streaming session (required)\n"
                  "  --backend <name>  inference backend: cpu|cuda|vulkan|metal|auto (default cpu)\n"
                  "  --device <n>      backend device index (default 0)\n"
@@ -502,13 +511,15 @@ int main(int argc, char ** argv) {
     // Writing to a peer that has closed its end must not kill the process (EPIPE
     // surfaces from write() instead and is handled per-connection).
     std::signal(SIGPIPE, SIG_IGN);
+
+    // The stop self-pipe must exist before the handlers that write to it.
     if (::pipe(g_stop_pipe) != 0) {
         std::fprintf(stderr, "[sidecar] error: pipe() failed: %s\n", std::strerror(errno));
         return 1;
     }
     ::fcntl(g_stop_pipe[1], F_SETFL, O_NONBLOCK);
     struct sigaction sa{};
-    sa.sa_handler = on_signal;
+    sa.sa_handler = on_signal;  // wakes main's poll() via the self-pipe
     ::sigemptyset(&sa.sa_mask);
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
@@ -526,10 +537,15 @@ int main(int argc, char ** argv) {
     const sidecar::TaskRegistry registry = sidecar::TaskRegistry::default_registry();
 
     sidecar::Socket listen_fd = sidecar::kInvalidSocket;
+    unsigned short bound_tcp_port = 0;
     try {
 #ifdef _WIN32
-        if (tcp_port < 1 || tcp_port > 65535) throw std::runtime_error("--tcp-port must be 1..65535");
-        listen_fd = bind_tcp_and_listen(static_cast<unsigned short>(tcp_port));
+        if (tcp_port < 0 || tcp_port > 65535) throw std::runtime_error("--tcp-port must be 0..65535");
+        const TcpListener listener = bind_tcp_and_listen(static_cast<unsigned short>(tcp_port));
+        listen_fd = listener.socket;
+        bound_tcp_port = listener.port;
+        std::printf("SIDECAR_TCP_PORT=%u\n", static_cast<unsigned>(listener.port));
+        std::fflush(stdout);
 #else
         listen_fd = bind_unix_and_listen(socket_path);
 #endif
@@ -538,7 +554,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 #ifdef _WIN32
-    log_line("info", "listening on 127.0.0.1:" + std::to_string(tcp_port) + "; registered model_task ids: " +
+    log_line("info", "listening on 127.0.0.1:" + std::to_string(bound_tcp_port) + "; registered model_task ids: " +
 #else
     log_line("info", "listening on " + socket_path + "; registered model_task ids: " +
 #endif
@@ -597,15 +613,24 @@ int main(int argc, char ** argv) {
         fds[0] = pollfd{listen_fd, POLLIN, 0};
         fds[1] = pollfd{g_stop_pipe[0], POLLIN, 0};
         if (::poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                continue;  // signal landed on this thread: re-check g_stop
+            }
             log_line("warn", std::string("poll() failed: ") + std::strerror(errno));
             continue;
         }
-        if (fds[1].revents != 0 || g_stop.load()) break;
-        if ((fds[0].revents & POLLIN) == 0) continue;
+        if (fds[1].revents != 0) {
+            break;  // stop pipe readable: SIGTERM/SIGINT landed on SOME thread
+        }
+        if ((fds[0].revents & POLLIN) == 0) {
+            continue;
+        }
         const sidecar::Socket conn = ::accept(listen_fd, nullptr, nullptr);
         if (conn < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ECONNABORTED) {
+                continue;  // spurious wakeup or the peer aborted between poll and accept
+            }
             log_line("warn", std::string("accept() failed: ") + std::strerror(errno));
             continue;
         }

@@ -25,8 +25,10 @@ inline void shutdown_socket(Socket s) { if (s != kInvalidSocket) ::shutdown(s, S
 inline std::string socket_error_text(int e) { return "Winsock error " + std::to_string(e); }
 }
 #else
+#include <sys/socket.h>
 #include <cerrno>
 #include <cstring>
+#include <string>
 #include <unistd.h>
 namespace sidecar {
 using Socket = int;

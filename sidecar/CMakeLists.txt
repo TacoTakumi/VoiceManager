@@ -216,6 +216,8 @@ add_executable(audiocpp_sidecar_tests
     ${AUDIOCPP_ROOT}/src/framework/text/chunking.cpp
     ${AUDIOCPP_ROOT}/src/framework/io/text.cpp
     ${AUDIOCPP_ROOT}/src/framework/runtime/options.cpp
+    # Since main 624cf918, TaskResult holds a json::Value (CustomSchemaOutput), so its
+    # destructor is referenced from the session header.
     ${AUDIOCPP_ROOT}/src/framework/io/json.cpp
 )
 target_include_directories(audiocpp_sidecar_tests PRIVATE

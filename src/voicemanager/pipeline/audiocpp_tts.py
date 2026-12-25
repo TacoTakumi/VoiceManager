@@ -367,13 +367,13 @@ class _TtsSidecarClient:
                 self._sock = self._dial(socket_path, deadline_s=5.0)
             else:
                 if os.name == "nt":
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                        probe.bind(("127.0.0.1", 0))
-                        socket_path = int(probe.getsockname()[1])
+                    socket_path = 0  # child binds port 0 and announces the chosen port
                 else:
                     self._owned_dir = tempfile.mkdtemp(prefix="vm-audiocpp-tts-")
                     socket_path = os.path.join(self._owned_dir, "sidecar.sock")
-                self._proc = self._spawn(bin_path, socket_path)
+                self._proc = self._spawn(bin_path, 0 if os.name == "nt" else socket_path)
+                if os.name == "nt":
+                    socket_path = self._read_tcp_port(self._proc)
                 self._sock = self._dial(socket_path, deadline_s=60.0)
             # The model loads on HELLO and a long-form generation can take minutes;
             # per-frame gaps while streaming are sub-second, so 120 s per recv is
@@ -385,6 +385,23 @@ class _TtsSidecarClient:
             # so the closed latch is dispose()/close()'s alone.
             self._close_locked()
             raise
+
+    @staticmethod
+    def _read_tcp_port(proc: subprocess.Popen) -> int:
+        """Read the port chosen by the child after it binds port 0."""
+        if proc.stdout is None:
+            raise SidecarError("spawn_failed", "Windows sidecar stdout is unavailable")
+        line = proc.stdout.readline().strip()
+        prefix = "SIDECAR_TCP_PORT="
+        if not line.startswith(prefix):
+            raise SidecarError("spawn_failed", f"Windows sidecar did not announce its TCP port: {line!r}")
+        try:
+            port = int(line[len(prefix):])
+        except ValueError as exc:
+            raise SidecarError("spawn_failed", f"Windows sidecar announced an invalid TCP port: {line!r}") from exc
+        if not 1 <= port <= 65535:
+            raise SidecarError("spawn_failed", f"Windows sidecar announced an out-of-range TCP port: {port}")
+        return port
 
     def _spawn(self, bin_path: str, socket_path: str | int) -> subprocess.Popen:
         model = self._config.get("model", "")
@@ -408,7 +425,8 @@ class _TtsSidecarClient:
         for pair in self._config.get("request_options", []) or []:
             argv += ["--request-option", pair]
         try:
-            return subprocess.Popen(argv)
+            return subprocess.Popen(argv, stdout=subprocess.PIPE if os.name == "nt" else None,
+                                    text=os.name == "nt", bufsize=1 if os.name == "nt" else -1)
         except OSError as exc:
             raise SidecarError("spawn_failed",
                                f"could not spawn TTS sidecar {bin_path!r}: {exc}") from exc
